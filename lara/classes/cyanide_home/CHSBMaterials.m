@@ -831,14 +831,25 @@ typedef struct {
 //    editing the `modulesSheer` descendant recipe made SpringBoard crash
 //    when Control Center loaded, so only plain recipes are edited now.
 //  - The App Library backdrop is `homeScreenOverlay` (plus the iPad
-//    variant), which used to be lumped in with folders.
+//    variant), which used to be lumped in with folders. On iOS 27 the
+//    visible App Library background is actually drawn by other material
+//    views SpringBoard puts on the Home Screen: `homeScreenOverlayLibrarySearch`
+//    (gaussianBlur + colorMatrix + colorBrightness), the progressive-blur
+//    edges `overlayFeatherBlur` (x2) and `librarySearchFeatherBlur`, and the
+//    zoomed knowledge backgrounds `knowledgeBackgroundZoomed` /
+//    `knowledgeBackgroundDarkZoomed` (descendant recipes of SpringBoardHome
+//    whose ancestor holds the blur radius). They are managed by the App
+//    Library and Search Pill elements here so Glass Control reaches them;
+//    names the running iOS build does not have are skipped safely by the
+//    apply loop, and recipes without a `blurRadius` / `colorMatrix` are left
+//    untouched by ch_glass_edit_plain / ch_glass_edit_descendant.
 static const CHGlassElement kCHGlassElements[] = {
     { "dock",         "dockDark,dockLight" },
     { "ccBackground", "overlayBackground,privacyCenterBackground,modulesBackground" },
     { "ccButtons",    "modules,auxiliary" },
     { "folders",      "folderDark,folderLight,folderDarkSimplified,folderLightSimplified,folderExpandedBackgroundHome,folderExpandedBackgroundHomeSimplified" },
-    { "appLibrary",   "homeScreenOverlay,homeScreenOverlay-iPad" },
-    { "searchPill",   "spotlightBlurBackground,knowledgeBackground,knowledgeBackgroundDark" },
+    { "appLibrary",   "homeScreenOverlay,homeScreenOverlay-iPad,homeScreenOverlayLibrarySearch,librarySearchFeatherBlur,overlayFeatherBlur" },
+    { "searchPill",   "spotlightBlurBackground,knowledgeBackground,knowledgeBackgroundDark,knowledgeBackgroundZoomed,knowledgeBackgroundDarkZoomed" },
     { NULL, NULL },
 };
 
@@ -1091,7 +1102,10 @@ bool ch_glass_apply(NSDictionary *config, NSString **why)
                 NSDictionary *plist = data ? [NSPropertyListSerialization propertyListWithData:data options:0 format:NULL error:nil] : nil;
                 if (![plist isKindOfClass:NSDictionary.class]) { ch_logf("[GLASS] %s: missing on this iOS\n", name.UTF8String); continue; }
                 NSDictionary *edited = ch_glass_edit_plain(name, plist, blur, transp, dim, hide);
-                if (!edited) continue;
+                if (!edited) {
+                    ch_logf("[GLASS] %s: no editable blurRadius/colorMatrix, skipped\n", name.UTF8String);
+                    continue;
+                }
                 NSData *out = ch_glass_plist_data(edited);
                 if (out) files[[name stringByAppendingPathExtension:@"materialrecipe"]] = out;
                 continue;
@@ -1099,7 +1113,10 @@ bool ch_glass_apply(NSDictionary *config, NSString **why)
             NSDictionary *desc = ch_sbmat_system_descendant(name);
             if (!desc) { ch_logf("[GLASS] %s: not on this iOS version, skipped\n", name.UTF8String); continue; }
             NSData *ancData = nil, *descData = nil;
-            if (!ch_glass_edit_descendant(name, desc, blur, transp, dim, hide, &ancData, &descData)) continue;
+            if (!ch_glass_edit_descendant(name, desc, blur, transp, dim, hide, &ancData, &descData)) {
+                ch_logf("[GLASS] %s: descendant skipped (ancestor or editable field not found)\n", name.UTF8String);
+                continue;
+            }
             NSString *ours = [@"laraext-" stringByAppendingString:name];
             files[[ours stringByAppendingPathExtension:@"materialrecipe"]] = ancData;
             files[[name stringByAppendingPathExtension:@"descendantrecipe"]] = descData;
