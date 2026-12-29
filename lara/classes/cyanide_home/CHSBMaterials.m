@@ -430,6 +430,84 @@ static void ch_sbmat_reload_home_backdrop(NSSet<NSString *> *names)
            reloaded ? "reloaded" : "not reloaded", (recipe ?: @"none yet").UTF8String);
 }
 
+// The App Library's full-screen backdrop (recipe
+// coplanarLeadingTrailingBackgroundBlur, created by SBSearchBackdropView)
+// is not met by the Home Screen's root folder view walk. SpringBoard keeps
+// it with the App Library controller (SBIconController's iconManager ->
+// overlayLibraryViewController) or with the root folder view's own
+// search / trailing-custom backdrop views, so look at those directly and
+// reload only material views whose recipe is one of `names` (no window-wide
+// walk; small subtrees only). Weighting is left alone (false): the backdrop
+// view drives its own weighting from its transition progress.
+static void ch_sbmat_reload_app_library(NSSet<NSString *> *names)
+{
+    int reloaded = 0;
+    uint64_t rootView = ch_sbmat_root_folder_view();
+
+    // 1. The root folder view's own backdrop views: search pulldown and the
+    //    trailing custom (App Library) page.
+    if (r_is_objc_ptr(rootView)) {
+        const char *ivars[2] = { "_searchBackdropView", "_trailingCustomBackdropView" };
+        const char *props[2] = { "searchBackdropView", "trailingCustomBackdropView" };
+        for (int i = 0; i < 2; i++) {
+            uint64_t backdrop = r_ivar_value(rootView, ivars[i]);
+            if (!r_is_objc_ptr(backdrop) && r_responds_main(rootView, props[i]))
+                backdrop = r_msg2_main(rootView, props[i], 0, 0, 0, 0);
+            uint64_t material = r_is_objc_ptr(backdrop) ? r_ivar_value(backdrop, "_materialView") : 0;
+            if (!r_is_objc_ptr(material) && r_is_objc_ptr(backdrop) && r_responds_main(backdrop, "_materialView"))
+                material = r_msg2_main(backdrop, "_materialView", 0, 0, 0, 0);
+            NSString *recipe = r_is_objc_ptr(material)
+                ? ch_sbmat_recipe_name(r_msg2_main(material, "layer", 0, 0, 0, 0)) : nil;
+            bool ok = recipe && [names containsObject:recipe] && ch_sbmat_reload_view(material, false);
+            if (ok) reloaded++;
+            ch_logf("[SBMAT] root backdrop %s: %s, material recipe %s, %s\n", ivars[i],
+                    r_is_objc_ptr(backdrop) ? "found" : "none", (recipe ?: @"?").UTF8String,
+                    !recipe ? "no material" : (ok ? "reloaded" : "not managed"));
+        }
+    }
+
+    // 2. The App Library controller's own view, when it has been loaded.
+    uint64_t ctrl = r_msg2_main(r_class("SBIconController"), "sharedInstance", 0, 0, 0, 0);
+    uint64_t mgr = r_is_objc_ptr(ctrl) && r_responds_main(ctrl, "iconManager")
+        ? r_msg2_main(ctrl, "iconManager", 0, 0, 0, 0) : 0;
+    uint64_t vc = 0;
+    if (r_is_objc_ptr(mgr)) {
+        if (r_responds_main(mgr, "overlayLibraryViewController"))
+            vc = r_msg2_main(mgr, "overlayLibraryViewController", 0, 0, 0, 0);
+        if (!r_is_objc_ptr(vc)) vc = r_ivar_value(mgr, "_overlayLibraryViewController");
+    }
+    bool loaded = r_is_objc_ptr(vc) && r_responds_main(vc, "isViewLoaded")
+        ? (r_msg2_main(vc, "isViewLoaded", 0, 0, 0, 0) & 0xff) != 0 : false;
+    uint64_t view = loaded ? r_msg2_main(vc, "view", 0, 0, 0, 0) : 0;
+    ch_logf("[SBMAT] App Library: controller=%d viewLoaded=%d\n", r_is_objc_ptr(vc), loaded);
+    if (r_is_objc_ptr(view)) {
+        reloaded += ch_sbmat_reload_views_under(view, names, "App Library view", false);
+    } else {
+        ch_logf("[SBMAT] App Library view: not loaded, skipped (views created later load the new recipes)\n");
+    }
+
+    // 3. Last resort when nothing matched yet: the root folder view's siblings
+    //    in its parent (a backdrop beside it rather than under it).
+    if (!reloaded && r_is_objc_ptr(rootView)) {
+        uint64_t parent = r_msg2_main(rootView, "superview", 0, 0, 0, 0);
+        uint64_t subs = r_is_objc_ptr(parent) ? r_msg2_main_retained(parent, "subviews") : 0;
+        if (r_is_objc_ptr(subs)) {
+            uint64_t count = r_msg2_main(subs, "count", 0, 0, 0, 0);
+            if (count > 64) count = 64;
+            int checked = 0;
+            for (uint64_t i = 0; i < count; i++) {
+                uint64_t sub = r_msg2_main(subs, "objectAtIndex:", i, 0, 0, 0);
+                if (!r_is_objc_ptr(sub) || sub == rootView) continue;
+                checked++;
+                reloaded += ch_sbmat_reload_views_under(sub, names, "Home Screen sibling", false);
+            }
+            r_release(subs);
+            ch_logf("[SBMAT] Home Screen parent: %d sibling view(s) checked, %d reloaded\n", checked, reloaded);
+        }
+    }
+    ch_logf("[SBMAT] App Library: %d reloaded in total\n", reloaded);
+}
+
 #pragma mark - Items and apply
 
 NSString * const kCHSBMatConfigKey = @"CYSpringBoardToolsConfig";
@@ -843,12 +921,18 @@ typedef struct {
 //    names the running iOS build does not have are skipped safely by the
 //    apply loop, and recipes without a `blurRadius` / `colorMatrix` are left
 //    untouched by ch_glass_edit_plain / ch_glass_edit_descendant.
+//  - The big full-screen App Library / search backdrop itself is
+//    `coplanarLeadingTrailingBackgroundBlur` (gaussianBlur + colorSaturate +
+//    colorBrightness; the recipe SBSearchBackdropView uses for the App
+//    Library; it is also dirtyZero's "Clear App Library BG"). Its material
+//    view is not under the root folder view, so ch_sbmat_reload_app_library
+//    reloads it through the App Library controller / root backdrop views.
 static const CHGlassElement kCHGlassElements[] = {
     { "dock",         "dockDark,dockLight" },
     { "ccBackground", "overlayBackground,privacyCenterBackground,modulesBackground" },
     { "ccButtons",    "modules,auxiliary" },
     { "folders",      "folderDark,folderLight,folderDarkSimplified,folderLightSimplified,folderExpandedBackgroundHome,folderExpandedBackgroundHomeSimplified" },
-    { "appLibrary",   "homeScreenOverlay,homeScreenOverlay-iPad,homeScreenOverlayLibrarySearch,librarySearchFeatherBlur,overlayFeatherBlur" },
+    { "appLibrary",   "homeScreenOverlay,homeScreenOverlay-iPad,homeScreenOverlayLibrarySearch,librarySearchFeatherBlur,overlayFeatherBlur,coplanarLeadingTrailingBackgroundBlur" },
     { "searchPill",   "spotlightBlurBackground,knowledgeBackground,knowledgeBackgroundDark,knowledgeBackgroundZoomed,knowledgeBackgroundDarkZoomed" },
     { NULL, NULL },
 };
@@ -932,18 +1016,76 @@ static NSData *ch_glass_plist_data(NSDictionary *plist)
     return [NSPropertyListSerialization dataWithPropertyList:plist format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
 }
 
+// Read-only diagnostics: names the fields a recipe really has and where its
+// blur fields live (some iOS builds do not keep `blurRadius` straight under
+// baseMaterial.materialFiltering, e.g. a per-style table), so a device log
+// shows why an edit was skipped or had no visible effect.
+static void ch_glass_collect_fields(id node, NSString *path, int depth, NSMutableArray<NSString *> *out)
+{
+    if (out.count >= 12 || depth > 6) return;
+    if ([node isKindOfClass:NSDictionary.class]) {
+        for (id key in (NSDictionary *)node) {
+            if (out.count >= 12) return;
+            if (![key isKindOfClass:NSString.class]) continue;
+            NSString *p = path.length ? [NSString stringWithFormat:@"%@.%@", path, key] : key;
+            id v = ((NSDictionary *)node)[key];
+            if ([key isEqualToString:@"blurRadius"] || [key isEqualToString:@"backdropScale"] || [key isEqualToString:@"blurAtEnd"]) {
+                if ([v isKindOfClass:NSNumber.class]) [out addObject:[NSString stringWithFormat:@"%@=%.2f", p, [v doubleValue]]];
+                else if ([v isKindOfClass:NSArray.class]) [out addObject:[NSString stringWithFormat:@"%@[%lu]", p, (unsigned long)[v count]]];
+            } else {
+                ch_glass_collect_fields(v, p, depth + 1, out);
+            }
+        }
+    } else if ([node isKindOfClass:NSArray.class]) {
+        NSUInteger i = 0;
+        for (id v in (NSArray *)node) {
+            if (out.count >= 12) return;
+            ch_glass_collect_fields(v, [NSString stringWithFormat:@"%@[%lu]", path, (unsigned long)i], depth + 1, out);
+            i++;
+        }
+    }
+}
+
+static NSString *ch_glass_key_list(id dict)
+{
+    if (![dict isKindOfClass:NSDictionary.class]) return @"-";
+    NSArray *keys = [(NSDictionary *)dict allKeys];
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    for (id k in keys) if ([k isKindOfClass:NSString.class]) [names addObject:k];
+    return names.count ? [names componentsJoinedByString:@","] : @"-";
+}
+
+static void ch_glass_log_fields(NSString *tag, NSDictionary *plist)
+{
+    if (![plist isKindOfClass:NSDictionary.class]) return;
+    NSDictionary *base = [plist[@"baseMaterial"] isKindOfClass:NSDictionary.class] ? plist[@"baseMaterial"] : nil;
+    NSDictionary *filt = [base[@"materialFiltering"] isKindOfClass:NSDictionary.class] ? base[@"materialFiltering"] : nil;
+    NSMutableArray<NSString *> *fields = [NSMutableArray array];
+    ch_glass_collect_fields(plist, @"", 0, fields);
+    NSString *fieldText = fields.count ? [fields componentsJoinedByString:@" "] : @"(no blurRadius/backdropScale)";
+    ch_logf("[GLASS] %s fields: top=[%s] base=[%s] filtering=[%s] %s\n", tag.UTF8String,
+            ch_glass_key_list(plist).UTF8String, ch_glass_key_list(base).UTF8String,
+            ch_glass_key_list(filt).UTF8String, fieldText.UTF8String);
+}
+
 // Apple's recipe with Glass Control applied. nil when nothing changes.
 static NSDictionary *ch_glass_edit_plain(NSString *name, NSDictionary *plist, double blurPct,
                                          double transpPct, double dimPct, bool hideBackground)
 {
     if (![plist isKindOfClass:NSDictionary.class]) return nil;
+    ch_glass_log_fields(name, plist);
     NSMutableDictionary *changed = [plist mutableCopy];
+    NSDictionary *origBase = [plist[@"baseMaterial"] isKindOfClass:NSDictionary.class] ? plist[@"baseMaterial"] : nil;
+    NSDictionary *origFilter = [origBase[@"materialFiltering"] isKindOfClass:NSDictionary.class] ? origBase[@"materialFiltering"] : nil;
+    double beforeBlur = [origFilter[@"blurRadius"] isKindOfClass:NSNumber.class] ? [origFilter[@"blurRadius"] doubleValue] : -1.0;
     NSMutableDictionary *base = [plist[@"baseMaterial"] isKindOfClass:NSDictionary.class]
         ? [plist[@"baseMaterial"] mutableCopy] : [NSMutableDictionary dictionary];
     if (hideBackground) {
         base[@"materialFiltering"] = @{ @"blurRadius": @0 };
         [base removeObjectForKey:@"tinting"];
         changed[@"baseMaterial"] = base;
+        ch_logf("[GLASS] %s: blur %.2f -> 0.00, tinting off (background disabled), matrix %d -> 0\n",
+                name.UTF8String, beforeBlur, origFilter[@"colorMatrix"] != nil);
         return [changed isEqual:plist] ? nil : changed;
     }
     NSMutableDictionary *filtering = [base[@"materialFiltering"] isKindOfClass:NSDictionary.class]
@@ -975,6 +1117,11 @@ static NSDictionary *ch_glass_edit_plain(NSString *name, NSDictionary *plist, do
             }
         }
     }
+    double afterBlur = [filtering[@"blurRadius"] isKindOfClass:NSNumber.class] ? [filtering[@"blurRadius"] doubleValue] : -1.0;
+    ch_logf("[GLASS] %s: blur %.2f -> %.2f, colorMatrix %d -> %d, tinting %d -> %d, changed=%d\n",
+            name.UTF8String, beforeBlur, afterBlur,
+            origFilter[@"colorMatrix"] != nil, filtering[@"colorMatrix"] != nil,
+            origBase[@"tinting"] != nil, base[@"tinting"] != nil, touched ? 1 : 0);
     if (!touched) return nil;
     base[@"materialFiltering"] = filtering;
     changed[@"baseMaterial"] = base;
@@ -994,6 +1141,9 @@ static bool ch_glass_edit_descendant(NSString *name, NSDictionary *desc, double 
     NSData *ancData = ancUrl ? [NSData dataWithContentsOfURL:ancUrl] : nil;
     NSDictionary *ancPlist = ancData ? [NSPropertyListSerialization propertyListWithData:ancData options:0 format:NULL error:nil] : nil;
     if (![ancPlist isKindOfClass:NSDictionary.class]) return false;
+    ch_logf("[GLASS] %s: ancestor=%s\n", name.UTF8String, ancestor.UTF8String);
+    ch_glass_log_fields([name stringByAppendingString:@" (ancestor)"], ancPlist);
+    ch_glass_log_fields([name stringByAppendingString:@" (descendant)"], desc);
 
     NSMutableDictionary *ancChanged = [ancPlist mutableCopy];
     NSMutableDictionary *ancBase = [ancPlist[@"baseMaterial"] isKindOfClass:NSDictionary.class]
@@ -1007,6 +1157,8 @@ static bool ch_glass_edit_descendant(NSString *name, NSDictionary *desc, double 
     NSMutableDictionary *dFilter = [dBase[@"materialFiltering"] isKindOfClass:NSDictionary.class]
         ? [dBase[@"materialFiltering"] mutableCopy] : [NSMutableDictionary dictionary];
     bool ancTouched = false, descTouched = false;
+    double blurBefore = -1.0, blurAfter = -1.0;
+    bool blurFromDesc = false;
 
     if (hideBackground) {
         ancFilter = [@{ @"blurRadius": @0 } mutableCopy];
@@ -1022,10 +1174,13 @@ static bool ch_glass_edit_descendant(NSString *name, NSDictionary *desc, double 
             double stockBlur = [blurFilter[@"blurRadius"] doubleValue];
             double newBlur = round(stockBlur * blurPct / 100.0 * 100.0) / 100.0;
             newBlur = MIN(MAX(newBlur, 0.0), 100.0);
+            blurBefore = stockBlur;
+            blurFromDesc = (blurFilter == dFilter);
             if (fabs(newBlur - stockBlur) > 0.001) {
                 blurFilter[@"blurRadius"] = @(newBlur);
                 if (blurFilter == dFilter) descTouched = true; else ancTouched = true;
             }
+            blurAfter = [blurFilter[@"blurRadius"] doubleValue];
         }
         double alpha = 0, rgb[3] = { 0, 0, 0 };
         if (ch_glass_overlay(name, transpPct, dimPct, &alpha, rgb)) {
@@ -1043,6 +1198,11 @@ static bool ch_glass_edit_descendant(NSString *name, NSDictionary *desc, double 
             }
         }
     }
+    ch_logf("[GLASS] %s: blur %.2f -> %.2f (%s), desc backdropScale %.2f, anc colorMatrix %d -> %d, desc tinting %d, changed anc=%d desc=%d\n",
+            name.UTF8String, blurBefore, blurAfter, blurFromDesc ? "descendant" : "ancestor",
+            [dFilter[@"backdropScale"] isKindOfClass:NSNumber.class] ? [dFilter[@"backdropScale"] doubleValue] : -1.0,
+            ancPlist[@"baseMaterial"][@"materialFiltering"][@"colorMatrix"] != nil, ancFilter[@"colorMatrix"] != nil,
+            dBase[@"tinting"] != nil, ancTouched ? 1 : 0, descTouched ? 1 : 0);
     if (!ancTouched && !descTouched) return false;
 
     ancBase[@"materialFiltering"] = ancFilter;
@@ -1190,6 +1350,7 @@ bool ch_glass_apply(NSDictionary *config, NSString **why)
     ch_sbmat_reload_folder_icons(managed);
     ch_sbmat_reload_control_center(managed);
     ch_sbmat_reload_home_backdrop(managed);
+    ch_sbmat_reload_app_library(managed);
     // Search background (SBSearchBackdropView, recipe knowledgeBackground*) and
     // any other matching material views on the Home Screen.
     int homeReloaded = r_is_objc_ptr(rootView)
