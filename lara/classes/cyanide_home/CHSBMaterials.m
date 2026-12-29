@@ -285,6 +285,103 @@ static uint64_t ch_sbmat_dock_material_view(void)
 // Recipes of items set to Disabled, during an apply.
 static NSSet<NSString *> *g_ch_sbmat_disabled;
 
+// CoreMaterial's recipe cache in SpringBoard (name -> MTRecipeMaterialSettings)
+// as found for this apply, so a layer's current settings can be compared with
+// what the cache holds for its recipe now.
+static uint64_t g_ch_sbmat_recipe_cache;
+
+// Recipe names that resolved in the cache while this apply loaded its files
+// through the probe layer (plain recipes first). One of them, different from
+// the layer's own recipe, is used as the temporary "bounce" name when a layer
+// keeps its previous settings object for an unchanged recipe name.
+static NSMutableArray<NSString *> *g_ch_sbmat_loaded;
+
+// Material views already reloaded during this apply (a view can be reached by
+// several walks: App Library, Home Screen, whole windows). Reset per apply.
+static uint64_t g_ch_sbmat_reloaded_views[64];
+static NSString *g_ch_sbmat_reloaded_recipes[64];
+static int g_ch_sbmat_reloaded_view_count;
+
+static void ch_sbmat_reload_begin(void)
+{
+    for (int i = 0; i < g_ch_sbmat_reloaded_view_count; i++) g_ch_sbmat_reloaded_recipes[i] = nil;
+    g_ch_sbmat_reloaded_view_count = 0;
+    g_ch_sbmat_loaded = [NSMutableArray array];
+    g_ch_sbmat_recipe_cache = 0;
+}
+
+static int ch_sbmat_reloaded_view_index(uint64_t view)
+{
+    for (int i = 0; i < g_ch_sbmat_reloaded_view_count; i++)
+        if (g_ch_sbmat_reloaded_views[i] == view) return i;
+    return -1;
+}
+
+static void ch_sbmat_note_reloaded_view(uint64_t view, NSString *recipe)
+{
+    if (g_ch_sbmat_reloaded_view_count >= 64) return;
+    g_ch_sbmat_reloaded_views[g_ch_sbmat_reloaded_view_count] = view;
+    g_ch_sbmat_reloaded_recipes[g_ch_sbmat_reloaded_view_count] = recipe;
+    g_ch_sbmat_reloaded_view_count++;
+}
+
+static void ch_sbmat_note_loaded(NSString *recipe)
+{
+    if (recipe.length && ![g_ch_sbmat_loaded containsObject:recipe]) [g_ch_sbmat_loaded addObject:recipe];
+}
+
+// A recipe name loaded into the cache this apply that is not `recipe`: plain
+// recipes first, the laraext- ancestors only if nothing else is left.
+static NSString *ch_sbmat_bounce_name_for(NSString *recipe)
+{
+    for (NSString *name in g_ch_sbmat_loaded)
+        if (![name isEqualToString:recipe] && ![name hasPrefix:@"laraext-"]) return name;
+    for (NSString *name in g_ch_sbmat_loaded)
+        if (![name isEqualToString:recipe]) return name;
+    return nil;
+}
+
+static uint64_t ch_sbmat_cached_settings(NSString *recipe)
+{
+    if (!r_is_objc_ptr(g_ch_sbmat_recipe_cache) || recipe.length == 0) return 0;
+    uint64_t key = r_cfstr(recipe.UTF8String);
+    if (!key) return 0;
+    uint64_t value = r_msg2_main(g_ch_sbmat_recipe_cache, "objectForKey:", key, 0, 0, 0);
+    ch_sbmat_cfrelease(key);
+    return value;
+}
+
+static uint64_t ch_sbmat_layer_settings(uint64_t layer)
+{
+    return r_is_objc_ptr(layer) && r_responds_main(layer, "_recipeSettings")
+        ? r_msg2_main(layer, "_recipeSettings", 0, 0, 0, 0) : 0;
+}
+
+// Read-only: the CAFilter names currently on the layer's `filters` (e.g.
+// gaussianBlur, variableBlur, colorMatrix) and whether any of them is a blur,
+// so the log shows what the reload actually put on the layer. Only the
+// filter's -name is read (no KVC, no filter values touched).
+static NSString *ch_sbmat_filter_summary(uint64_t layer, bool *outHasBlur)
+{
+    if (outHasBlur) *outHasBlur = false;
+    if (!r_is_objc_ptr(layer) || !r_responds_main(layer, "filters")) return @"-";
+    uint64_t arr = r_msg2_main_retained(layer, "filters");
+    if (!r_is_objc_ptr(arr)) return @"none";
+    uint64_t items[16];
+    int n = r_array_items_of_class(arr, 0, items, 16);
+    r_release(arr);
+    if (n <= 0) return @"none";
+    NSMutableArray<NSString *> *labels = [NSMutableArray array];
+    for (int i = 0; i < n; i++) {
+        char name[64] = {0};
+        uint64_t nm = r_responds_main(items[i], "name") ? r_msg2_main(items[i], "name", 0, 0, 0, 0) : 0;
+        if (r_is_objc_ptr(nm)) r_read_nsstring(nm, name, sizeof(name));
+        [labels addObject:name[0] ? @(name) : @"?"];
+        if (outHasBlur && name[0] && strstr(name, "lur")) *outHasBlur = true;
+    }
+    return [labels componentsJoinedByString:@","];
+}
+
 // Makes an existing material view load its recipe again (from the cache,
 // which now holds ours or Apple's) and show it fully. Disabled: an existing
 // layer keeps its old filters when the new settings are an identity
@@ -297,13 +394,41 @@ static NSSet<NSString *> *g_ch_sbmat_disabled;
 // background behind for a moment when dismissing.
 static bool ch_sbmat_reload_view(uint64_t view, bool setWeighting)
 {
-    uint64_t layer = r_is_objc_ptr(view) ? r_msg2_main(view, "layer", 0, 0, 0, 0) : 0;
+    if (!r_is_objc_ptr(view)) return false;
+    // Each view is reloaded once per apply: the App Library lookup, the Home
+    // Screen walk and the whole-window walk all reach the same views.
+    if (ch_sbmat_reloaded_view_index(view) >= 0) return false;
+    uint64_t layer = r_msg2_main(view, "layer", 0, 0, 0, 0);
     NSString *recipe = r_is_objc_ptr(layer) && r_responds_main(layer, "setRecipeName:") ? ch_sbmat_recipe_name(layer) : nil;
     if (!recipe) return false;
+    ch_sbmat_note_reloaded_view(view, recipe);
     uint64_t str = r_cfstr(recipe.UTF8String);
-    uint64_t before = r_msg2_main(layer, "_recipeSettings", 0, 0, 0, 0);
+    uint64_t before = ch_sbmat_layer_settings(layer);
+    uint64_t cached = ch_sbmat_cached_settings(recipe);
     r_msg2_main(layer, "setRecipeName:", str, 0, 0, 0);
-    uint64_t after = r_msg2_main(layer, "_recipeSettings", 0, 0, 0, 0);
+    uint64_t after = ch_sbmat_layer_settings(layer);
+    bool forced = false;
+    // On iOS 27 a layer whose recipe name did not change can hand back the very
+    // same settings object (seen for knowledgeBackground: before == after),
+    // so a pointer compare alone cannot tell whether it resolved the recipe
+    // again. When the layer is not already on the object the cache now holds
+    // for this recipe, switch its name to another recipe that loaded into the
+    // cache this apply and straight back: the name really changes, so the
+    // lookup runs again and the layer ends on the cache's current settings.
+    if (after == before && before != cached) {
+        NSString *bounceName = ch_sbmat_bounce_name_for(recipe);
+        uint64_t bounce = bounceName ? r_cfstr(bounceName.UTF8String) : 0;
+        if (bounce) {
+            r_msg2_main(layer, "setRecipeName:", bounce, 0, 0, 0);
+            uint64_t mid = ch_sbmat_layer_settings(layer);
+            r_msg2_main(layer, "setRecipeName:", str, 0, 0, 0);
+            ch_sbmat_cfrelease(bounce);
+            after = ch_sbmat_layer_settings(layer);
+            forced = true;
+            ch_logf("[SBMAT] %s: recipe switch via %s to force lookup (settings 0x%llx -> 0x%llx -> 0x%llx, cache 0x%llx)\n",
+                    recipe.UTF8String, bounceName.UTF8String, before, mid, after, cached);
+        }
+    }
     ch_sbmat_cfrelease(str);
     bool disabled = [g_ch_sbmat_disabled containsObject:recipe];
     // Back on before reconfiguring, in case an earlier Disabled switched it off.
@@ -327,9 +452,48 @@ static bool ch_sbmat_reload_view(uint64_t view, bool setWeighting)
         r_msg2_main(layer, "setBackgroundColor:", 0, 0, 0, 0);
     }
     r_msg2_main(view, "setHidden:", disabled, 0, 0, 0);
-    ch_logf("[SBMAT] %s reloaded (%s)%s\n", recipe.UTF8String, before != after ? "new settings" : "same settings",
-           disabled ? ", backdrop off and hidden (Disabled)" : "");
-    return before != after;
+    bool changed = before != after;
+    bool current = before != 0 && before == cached;
+    bool hasBlur = false;
+    NSString *filters = ch_sbmat_filter_summary(layer, &hasBlur);
+    const char *state = changed ? "new settings" : current ? "already current" : "same settings";
+    ch_logf("[SBMAT] %s reloaded (%s%s; settings 0x%llx -> 0x%llx, cache 0x%llx; filters=[%s] blur=%s)%s\n",
+            recipe.UTF8String, state, forced ? ", forced" : "", before, after, cached,
+            filters.UTF8String, hasBlur ? "yes" : "no",
+            disabled ? ", backdrop off and hidden (Disabled)" : "");
+    return changed || current;
+}
+
+static NSString *ch_sbmat_histogram_string(NSCountedSet *seen)
+{
+    NSMutableArray<NSString *> *list = [NSMutableArray array];
+    for (NSString *r in seen) [list addObject:[NSString stringWithFormat:@"%@x%lu", r, (unsigned long)[seen countForObject:r]]];
+    return [list componentsJoinedByString:@", "];
+}
+
+// The actual walk: every MTMaterialView under `root` (ch_collect_views_main's
+// 4096-visit / 256-view caps apply), the managed ones reloaded, filling
+// `outTotal` and `histogram` when given. No logging.
+static int ch_sbmat_reload_materials_under(uint64_t root, NSSet<NSString *> *names, bool setWeighting,
+                                           int *outTotal, NSCountedSet *histogram)
+{
+    if (!r_is_objc_ptr(root)) return 0;
+    static uint64_t views[256];
+    int n = ch_collect_views_main(root, r_class("MTMaterialView"), views, 256);
+    int reloaded = 0;
+    for (int i = 0; i < n; i++) {
+        int done = ch_sbmat_reloaded_view_index(views[i]);
+        if (done >= 0) {
+            if (histogram) [histogram addObject:g_ch_sbmat_reloaded_recipes[done] ?: @"?"];
+            continue;
+        }
+        uint64_t layer = r_msg2_main(views[i], "layer", 0, 0, 0, 0);
+        NSString *recipe = ch_sbmat_recipe_name(layer);
+        if (histogram) [histogram addObject:recipe ?: @"?"];
+        if (recipe && [names containsObject:recipe] && ch_sbmat_reload_view(views[i], setWeighting)) reloaded++;
+    }
+    if (outTotal) *outTotal = n;
+    return reloaded;
 }
 
 // Existing material views under `root` whose recipe is one of `names`,
@@ -337,21 +501,84 @@ static bool ch_sbmat_reload_view(uint64_t view, bool setWeighting)
 static int ch_sbmat_reload_views_under(uint64_t root, NSSet<NSString *> *names, const char *what, bool setWeighting)
 {
     if (!r_is_objc_ptr(root)) { ch_logf("[SBMAT] %s: not loaded, nothing to reload\n", what); return 0; }
-    static uint64_t views[256];
-    int n = ch_collect_views_main(root, r_class("MTMaterialView"), views, 256);
-    int reloaded = 0;
     NSCountedSet *seen = [NSCountedSet set];
-    for (int i = 0; i < n; i++) {
-        uint64_t layer = r_msg2_main(views[i], "layer", 0, 0, 0, 0);
-        NSString *recipe = ch_sbmat_recipe_name(layer);
-        [seen addObject:recipe ?: @"?"];
-        if (recipe && [names containsObject:recipe] && ch_sbmat_reload_view(views[i], setWeighting)) reloaded++;
-    }
-    NSMutableArray *list = [NSMutableArray array];
-    for (NSString *r in seen) [list addObject:[NSString stringWithFormat:@"%@x%lu", r, (unsigned long)[seen countForObject:r]]];
+    int n = 0;
+    int reloaded = ch_sbmat_reload_materials_under(root, names, setWeighting, &n, seen);
     ch_logf("[SBMAT] %s: %d material view(s) [%s], %d reloaded\n", what, n,
-           [list componentsJoinedByString:@", "].UTF8String, reloaded);
+           ch_sbmat_histogram_string(seen).UTF8String, reloaded);
     return reloaded;
+}
+
+// Every window SpringBoard owns: UIApplication.sharedApplication.windows
+// (still answering on iOS 27), else the connected scenes' windows. Capped.
+static int ch_sbmat_collect_windows(uint64_t *out, int cap)
+{
+    uint64_t app = r_msg2_main(r_class("UIApplication"), "sharedApplication", 0, 0, 0, 0);
+    if (!r_is_objc_ptr(app)) return 0;
+    uint64_t windowCls = r_class("UIWindow");
+    int n = 0;
+    uint64_t wins = r_responds_main(app, "windows") ? r_msg2_main_retained(app, "windows") : 0;
+    if (r_is_objc_ptr(wins)) {
+        n = r_array_items_of_class(wins, windowCls, out, cap);
+        if (!n) n = r_array_items_of_class(wins, 0, out, cap);
+        r_release(wins);
+    }
+    if (n > 0) return n;
+    // Fallback: connectedScenes -> each scene's windows.
+    if (!r_responds_main(app, "connectedScenes")) return 0;
+    uint64_t scenes = r_msg2_main_retained(app, "connectedScenes");
+    if (!r_is_objc_ptr(scenes)) return 0;
+    uint64_t arr = r_msg2_main_retained(scenes, "allObjects");
+    if (r_is_objc_ptr(arr)) {
+        uint64_t items[16];
+        int ns = r_array_items_of_class(arr, 0, items, 16);
+        for (int i = 0; i < ns && n < cap; i++) {
+            if (!r_responds_main(items[i], "windows")) continue;
+            uint64_t sw = r_msg2_main_retained(items[i], "windows");
+            if (!r_is_objc_ptr(sw)) continue;
+            int k = r_array_items_of_class(sw, windowCls, out + n, cap - n);
+            if (!k) k = r_array_items_of_class(sw, 0, out + n, cap - n);
+            n += k;
+            r_release(sw);
+        }
+        r_release(arr);
+    }
+    r_release(scenes);
+    return n;
+}
+
+// Reloads managed material views in every window, not only under the Home
+// Screen's root folder view: SpringBoard keeps material views of its own in
+// other window subtrees too (Spotlight / Today view / App Library search
+// backdrops among them), and those never showed up in the root folder view
+// walk. One walk per window (ch_collect_views_main's own caps apply per
+// call); views already reloaded earlier in this apply are skipped by
+// ch_sbmat_reload_view. Weighting stays with the owner (false --
+// SBSearchBackdropView drives its own weighting from its transition
+// progress).
+static void ch_sbmat_reload_all_windows(NSSet<NSString *> *names)
+{
+    uint64_t windows[48];
+    int nWindows = ch_sbmat_collect_windows(windows, 48);
+    if (nWindows <= 0) { ch_logf("[SBMAT] Windows: none found, skipped\n"); return; }
+    int total = 0, reloaded = 0;
+    NSCountedSet *hist = [NSCountedSet set];
+    for (int i = 0; i < nWindows; i++) {
+        int wTotal = 0;
+        NSCountedSet *wHist = [NSCountedSet set];
+        int k = ch_sbmat_reload_materials_under(windows[i], names, false, &wTotal, wHist);
+        for (NSString *r in wHist) {
+            NSUInteger c = [wHist countForObject:r];
+            for (NSUInteger j = 0; j < c; j++) [hist addObject:r];
+        }
+        total += wTotal;
+        reloaded += k;
+        if (wTotal > 0)
+            ch_logf("[SBMAT] Window %d: %d material view(s) [%s], %d reloaded\n", i, wTotal,
+                    ch_sbmat_histogram_string(wHist).UTF8String, k);
+    }
+    ch_logf("[SBMAT] Windows: %d window(s), %d material view(s) [%s], %d reloaded\n", nWindows, total,
+            ch_sbmat_histogram_string(hist).UTF8String, reloaded);
 }
 
 // Folder icons on the Home Screen and in the dock each have a material view
@@ -458,11 +685,12 @@ static void ch_sbmat_reload_app_library(NSSet<NSString *> *names)
                 material = r_msg2_main(backdrop, "_materialView", 0, 0, 0, 0);
             NSString *recipe = r_is_objc_ptr(material)
                 ? ch_sbmat_recipe_name(r_msg2_main(material, "layer", 0, 0, 0, 0)) : nil;
-            bool ok = recipe && [names containsObject:recipe] && ch_sbmat_reload_view(material, false);
+            bool managed = recipe && [names containsObject:recipe];
+            bool ok = managed && ch_sbmat_reload_view(material, false);
             if (ok) reloaded++;
             ch_logf("[SBMAT] root backdrop %s: %s, material recipe %s, %s\n", ivars[i],
                     r_is_objc_ptr(backdrop) ? "found" : "none", (recipe ?: @"?").UTF8String,
-                    !recipe ? "no material" : (ok ? "reloaded" : "not managed"));
+                    !recipe ? "no material" : !managed ? "not managed" : ok ? "reloaded" : "not reloaded");
         }
     }
 
@@ -534,6 +762,7 @@ bool ch_sbmat_apply(NSDictionary<NSString *, NSDictionary *> *config, NSString *
 {
     __autoreleasing NSString *dummy = nil;
     if (!why) why = &dummy;
+    ch_sbmat_reload_begin();
 
     // Our recipes, and every name we manage (Visible ones get Apple's back).
     NSMutableArray<NSString *> *allNames = [NSMutableArray array];
@@ -591,6 +820,7 @@ bool ch_sbmat_apply(NSDictionary<NSString *, NSDictionary *> *config, NSString *
         *why = @"CoreMaterial's recipe cache wasn't found. Check the log.";
         return false;
     }
+    g_ch_sbmat_recipe_cache = cache;
     uint64_t bundleCls = r_class("NSBundle");
     if (!r_responds(bundleCls, "_setCoreMaterialOverrideRecipeBundleURL:")) {
         *why = @"This iOS version has no CoreMaterial override.";
@@ -649,6 +879,7 @@ bool ch_sbmat_apply(NSDictionary<NSString *, NSDictionary *> *config, NSString *
             r_msg2_main(probe, "setRecipeName:", key, 0, 0, 0);
             bool loaded = r_msg2_main(cache, "objectForKey:", key, 0, 0, 0) != 0;
             ch_sbmat_cfrelease(key);
+            if (loaded) ch_sbmat_note_loaded(file.stringByDeletingPathExtension);
             ch_logf("[SBMAT] %s: %s\n", file.stringByDeletingPathExtension.UTF8String, loaded ? "ours" : "not loaded");
         }
         r_release(probe);
@@ -1223,6 +1454,7 @@ bool ch_glass_apply(NSDictionary *config, NSString **why)
 {
     __autoreleasing NSString *dummy = nil;
     if (!why) why = &dummy;
+    ch_sbmat_reload_begin();
     if (![config isKindOfClass:NSDictionary.class]) config = @{};
     NSDictionary *global = [config[@"global"] isKindOfClass:NSDictionary.class] ? config[@"global"] : @{};
     NSDictionary *elements = [config[@"elements"] isKindOfClass:NSDictionary.class] ? config[@"elements"] : @{};
@@ -1290,6 +1522,7 @@ bool ch_glass_apply(NSDictionary *config, NSString **why)
         *why = @"CoreMaterial's recipe cache wasn't found. Check the log.";
         return false;
     }
+    g_ch_sbmat_recipe_cache = cache;
     uint64_t bundleCls = r_class("NSBundle");
     if (!r_responds(bundleCls, "_setCoreMaterialOverrideRecipeBundleURL:")) {
         *why = @"This iOS version has no CoreMaterial override.";
@@ -1334,6 +1567,7 @@ bool ch_glass_apply(NSDictionary *config, NSString **why)
             r_msg2_main(probe, "setRecipeName:", key, 0, 0, 0);
             bool loaded = r_msg2_main(cache, "objectForKey:", key, 0, 0, 0) != 0;
             ch_sbmat_cfrelease(key);
+            if (loaded) ch_sbmat_note_loaded(file.stringByDeletingPathExtension);
             ch_logf("[GLASS] %s: %s\n", file.stringByDeletingPathExtension.UTF8String, loaded ? "ours" : "not loaded");
         }
         r_release(probe);
@@ -1355,6 +1589,11 @@ bool ch_glass_apply(NSDictionary *config, NSString **why)
     // any other matching material views on the Home Screen.
     int homeReloaded = r_is_objc_ptr(rootView)
         ? ch_sbmat_reload_views_under(rootView, managed, "Home Screen", true) : 0;
+    // Every window, not only the Home Screen's root folder view: Spotlight,
+    // the Today view and the App Library search backdrops live across
+    // SpringBoard's window subtrees too. Views already reloaded above are
+    // skipped (ch_sbmat_reload_view); weighting stays false here.
+    ch_sbmat_reload_all_windows(managed);
     ch_logf("[GLASS] applied: %lu recipe file(s), dock %s, home screen %d reloaded\n", (unsigned long)files.count,
             dockOK ? "reloaded" : "not found", homeReloaded);
     return true;
